@@ -16,6 +16,8 @@
 | `demo.py` | 展签系统可重跑演示（每次重建工作目录、动态端口、含进程重启） |
 | `catalog_server.py` | 图录订单与装订作业：版式（引用展签包号）、规格、批号入库、整单贪心保住、发料独占、结单三去向对账、批次永久隔离、重制/交付/召回、幂等与并发串行化 |
 | `catalog_demo.py` | 图录系统可重跑演示：自动拉起档案馆+平台+图录后端，覆盖争用改排、发料后隔离结单、交付后按批号召回、部分发料、幂等/并发/重启 |
+| `custody_server.py` | **借展原件保管**：一个脚本两种角色——`--role museum` 各馆独立持库（中心初始登记下发、新箱新封签、箱可套装、仅保管馆拆最外层、发出凭单与指定馆整批签收、馆端位置/可办动作查询、op_id 幂等）；`--role center` 中心登记 + 乱序/迟到/重送记录固定点对账（缺前因留存待核对、前因到齐级联推进、逐件去向与封/拆/发/签追溯、同号异内容拒绝） |
+| `custody_demo.py` | 借展保管可重跑演示：自动拉起中心+三馆，覆盖三馆离线 HTTP 转交、接收后拆箱分送、下游签收先报中心而前序后补的级联对账、旧凭单/旧记录重送不回移、16 线程争用与 8 路并发、M2/中心/M1 三次重启续办、SQLite 终检 |
 | `common.py` | 规范化 JSON / SHA-256 / HTTP 微框架 |
 
 运行展签演示：
@@ -29,6 +31,30 @@ python3 demo.py --dir /tmp/exhibition-demo
 
 ```bash
 python3 catalog_demo.py --dir /tmp/catalog-demo
+```
+
+运行借展原件保管演示（自动拉起 1 个中心 + 3 个馆端、动态端口、三次进程重启，
+21 个步骤 140+ 断言，结尾打印 `CUSTODY DEMO PASS`；凭单信封落盘在
+`--dir/relay/`，可直接用 curl 重放）：
+
+```bash
+python3 custody_demo.py --dir /tmp/custody-demo
+```
+
+单独启动借展保管的中心与三馆（各馆独立 SQLite、可断网办理；中心 `--museum`
+配置起始馆地址后，登记时会联网把初始保管记录下发该馆）：
+
+```bash
+# 中心
+python3 custody_server.py --role center --port 9500 --db /data/custody-center.sqlite \
+    --museum M1=http://127.0.0.1:9401
+# 三家馆端（各自独立持库；--center-url 仅供 POST /sync 服务端上传）
+python3 custody_server.py --role museum --museum-id M1 --port 9401 --db /data/m1.sqlite \
+    --center-url http://127.0.0.1:9500
+python3 custody_server.py --role museum --museum-id M2 --port 9402 --db /data/m2.sqlite \
+    --center-url http://127.0.0.1:9500
+python3 custody_server.py --role museum --museum-id M3 --port 9403 --db /data/m3.sqlite \
+    --center-url http://127.0.0.1:9500
 ```
 
 单独启动图录后端（`--platform-db` 以只读方式核验展签包号；也可用
@@ -316,3 +342,229 @@ curl -s $CAT/batches -X POST -H 'Content-Type: application/json' \
    11. 重启 catalog 进程：召回/交付/幂等/库存保持，旧幂等键重放成功，
    重启前未结的 GR-E 工单重启后结单交付；12. 直连 SQLite 复核全部已结
    工单 `发出=用掉+退回+废料` 守恒。
+
+---
+
+# 借展原件保管（`custody_server.py` / `custody_demo.py`）
+
+联展借来的原件要装箱在几个馆之间周转：馆员在库房断网时也要能交接，接收馆
+签收后可以拆箱，再把其中一部分送往下一馆；中心收到迟交、乱序、重送的记录
+后仍要查清逐件去向。本模块在同一套 `common.py` JSON 微框架 + SQLite(WAL)
+上实现，**一个脚本两种角色**：馆端各馆独立进程、独立持库；中心单独运行做
+登记与跨馆对账。不接物流设备——凭单与记录由可信馆员/服务经 HTTP 人工转交。
+
+## 角色与数据流
+
+```
+中心 center.sqlite                馆端 m1/m2/m3.sqlite（各自独立，断网可办）
+POST /items 登记原件 ──register 信封──▶ POST /records/ingest（起始馆落为散件）
+   │                                      封箱 / 拆箱 / 发出（生成凭单+dispatch 记录）
+   │                                        │ GET /waybills/{id} 取凭单信封
+   │                                        ▼ 人工 HTTP 转交（curl/脚本/可信服务）
+   │                              接收馆 POST /waybills/import → POST /waybills/{id}/sign
+   │                                        签收后立即拆箱/再发出（无需中心）
+   ◀── POST /records（单条或 {records:[...]}，可乱序/迟到/重送）── 各馆 /ops 或 /sync
+```
+
+- **办理记录信封**：`{op_id(办理编号), op_type, museum_id, seq, actor, payload,
+  created_at, record_hash}`，`record_hash = sha256(规范化 JSON(除哈希外字段))`。
+  `op_type ∈ register / seal / open / dispatch / sign`。
+- **凭单 waybill**：发出时生成，`waybill_id` + 唯一 `handover_id`（本次交接
+  身份）+ 经办 `actor` + `carrier`（可信馆员人工转交模拟）+ `target`（一件
+  未装箱原件或一只最外层封箱）+ `manifest`（实际随行箱件**闭包**：根箱/根件
+  及其全部嵌套箱、件，每条带 `seal_no/parent_id/box_id/name`）+
+  `manifest_hash` + 内嵌完整 `dispatch_record`。`GET /waybills/{id}` 的返回
+  就是可直接 `POST /waybills/import`（或 `curl -d @file`）的信封。
+
+## 馆端业务规则（硬闸门）
+
+1. **登记与初始下发**：原件按唯一 `item_id` 在中心登记，指定一处起始馆；
+   中心登记后若配置了 `--museum M1=url` 则同步 POST register 信封到该馆
+   `/records/ingest`（失败不回滚登记，可用 `POST /items/{id}/push` 重发）。
+   馆端把原件落为 `loose` 散件；各馆库互不可见。
+2. **封箱 `POST /seals`**：把本馆当前可处置的**散件**（`item.status=loose`）
+   和**已封好的最外层箱**（`box.status=sealed 且无 parent`）装入一个**新箱**
+   `box_id`（可省略自动生成），每次必须用**新封签号** `seal_no`（库内唯一）。
+   封箱后：散件 → `packed`（指向新箱）；入箱内箱 → `packed`（父箱=新箱），
+   内箱封签保留。箱可任意套装；封箱后内件只能随整箱移动，对箱内原件/被套装
+   内箱的直接办理动作返回空。
+3. **拆箱 `POST /boxes/{bid}/open`**：只有**当前保管馆**（`box.museum_id`
+   == 本馆）能拆，且只能拆**最外层**（`parent_box_id IS NULL`、单元态
+   `sealed`）。拆开后外层箱置 `opened`（留痕不可再拆）；直接散件释放为
+   `loose`；直接内箱释放为新的最外层 `sealed`（父指针清空），更深层关系不变。
+4. **发出 `POST /dispatch`**：目标只能是一件 `loose` 原件或一只最外层
+   `sealed` 箱，接收馆 `to_museum` 必须不同于本馆。成功后凭单落库（发出馆
+   状态 `issued`），闭包内全部单元立即置 `transit` 并记 `waybill_id`——
+   **发出馆立即停止处置整批随行物**：再拆、再发、把内件另封一律 409，
+   即使凭单送达延迟。系统**没有取消端点**；只能 `GET /waybills/{id}` 重取
+   原凭单。
+5. **人工转交与签收**：`POST /waybills/import` 校验清单哈希与 dispatch
+   记录哈希，且**仅凭单 `to_museum` 等于本馆编号**才入库（其他馆 409；
+   同凭单同内容重复导入幂等返回既有状态，异内容 409）。`POST
+   /waybills/{wid}/sign` 由指定接收馆整批签收：按凭单 manifest 把全部
+   箱/件投影到本馆（根件 `loose`、根箱 `sealed`，嵌套保持 packed），凭单
+   置 `signed`。**签收即刻生效**，随后可立刻拆箱或继续转运，无需等待中心。
+   一张凭单只能签一次；新办理号重复签收 409。
+6. **馆端查询**：`GET /disposable` 给当前可封箱/可发出的散件与最外层箱；
+   `GET /items/{id}` 给原件在箱路径（外→内 `[{box_id,seal_no}]`）、当前
+   状态与 `actions`（散件 `["seal","dispatch"]`；最外层箱
+   `["open","dispatch"]`；箱内/在途/已拆为空）与本馆事件链；
+   `GET /boxes/{id}` 给装箱树；`GET /waybills[/{id}]` 与 `GET /ops`。
+
+## 中心对账规则（乱序、迟到、重送的核心）
+
+- `POST /records` 接受单条信封或 `{"records":[...]}` 分批；每条按 `op_id`
+  主键去重，校验 `record_hash` 与内容哈希：**同 op_id 同内容重送返回首次
+  处理结果**（`replayed:true`），**同 op_id 异内容 409**；批量中一条异内容
+  整批拒绝。
+- 新记录先落 `cen_records(apply_state=pending)` 并抽取引用单元到
+  `cen_op_units`，随后 `reconcile()` 做**固定点重放**：按到达序反复扫描
+  pending，用与馆端同构的因果状态机尝试投影（register/seal/open/dispatch/
+  sign）。缺前因（如 sign 先到而 dispatch 未到、seal 外层先到而内箱 seal
+  未到）返回原因，记录保持 `pending` 并写 `blocked_reason`，**绝不更改
+  `cen_item_state` 保管状态**；单条记录对账异常被捕获，不卡住无关箱件。
+- 每轮有记录应用就继续下一轮；**前因到齐后的同一次上传内会级联推进整条
+  因果链**（演示中最后一条 `SEAL-BXB` 触发 7 条记录按
+  封内箱→封外箱→发出 WB1→签收 WB1→拆外箱→发出 WB3→签收 WB3 全部应用），
+  馆员无需重送。中心启动时也跑一次 reconcile，重启后可继续对账。
+- 投影表 `cen_units/cen_boxes/cen_waybills/cen_item_state` 与馆端同构；
+  每条应用的记录向涉及的**全部原件闭包**追加 `cen_item_events`
+  （`UNIQUE(item_id,op_id,op_type)` 防重）。`GET /items/{id}` 返回
+  `custody`（`phase=held` 时给 `museum_id` 与箱路径；`phase=in_transit`
+  时给 `waybill_id/from/to`，即“最后确认的保管馆或在途交接”）、完整
+  `events`（封箱/拆箱/发出/签收历史）与 `pending_records`（引用该件的
+  待核对记录）；`GET /pending` 列全部待核对与原因；`GET /verify` 做哈希、
+  投影一致性等自检。
+- **旧记录/旧凭单重送不回移**：同 op_id 永不重复投影；状态机只沿因果链
+  前进——对已推进到下游的单元，旧动作（如已拆箱后的旧发出）在重放校验中
+  也无法把状态改回。馆端旧凭单重导入/旧签收重放同样只查回首次结果。
+
+## 并发、幂等与重启
+
+- 馆端所有写请求在进程级 `threading.RLock` + 单个 SQLite 事务内完成
+  “幂等检查 → 业务校验/投影/落记录 → 幂等行”；幂等表 `cus_idem` 以办理
+  编号为键（`body.op_id`，也认 `X-Op-Id` / `idem_key`），保存请求体哈希与
+  首次响应。任意并发办理等价于某个完整逐笔顺序。演示用 16 线程同发一件
+  散件验证恰 1 成 15 拒、只生成 1 张凭单；8 路互不相交封箱+发出全部成功。
+- 中心 `POST /records` 同样在全局锁 + 单事务内去重与对账；记录与投影同
+  事务提交。
+- 全部状态在各 `*.sqlite`（WAL）。演示中依次重启 M2（签收后）、中心
+  （6 条 pending 时）、M1（并发之后）：幂等记录、箱件、凭单、pending 队列
+  均保持，旧 op_id 重放返回原响应，重启前未办完的链可继续。
+
+## HTTP 用法（curl 可复跑片段）
+
+```bash
+C=http://127.0.0.1:9500; M1=http://127.0.0.1:9401
+M2=http://127.0.0.1:9402; M3=http://127.0.0.1:9403
+
+# 0) 中心登记原件并指定起始馆 M1（配置了 --museum M1=... 会自动下发）
+curl -s $C/items -X POST -H 'Content-Type: application/json' -d '{
+  "item_id":"ART-01","name":"山水图轴","initial_museum_id":"M1",
+  "register_op_id":"OP-REG-ART-01"}'
+
+# 1) M1 封箱：散件 + 已封内箱装入新箱，新封签号
+curl -s $M1/seals -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"OP-M1-SEAL-OUT","box_id":"BX-OUT","seal_no":"SEAL-OUT-1",
+  "contents":[{"kind":"item","id":"ART-04"},{"kind":"box","id":"BX-B"}],
+  "actor":{"actor_id":"LIB-WANG","actor_name":"王馆员"}}'
+
+# 2) M1 发出最外层箱 BX-OUT → M2，生成凭单 WB-1（交接身份 HD-1）
+curl -s $M1/dispatch -X POST -H 'Content-Type: application/json' -d '{
+  "op_id":"OP-M1-DISP-WB1","waybill_id":"WB-1","handover_id":"HD-2026-0001",
+  "target":{"kind":"box","id":"BX-OUT"},"to_museum":"M2",
+  "actor":{"actor_id":"LIB-WANG"}}' | python3 -m json.tool
+
+# 3) 断网人工转交：把系统凭单原样导出，再 POST 给接收馆（等价可信馆员转交）
+curl -s $M1/waybills/WB-1 > WB-1.json
+curl -s $M2/waybills/import -X POST -H 'Content-Type: application/json' -d @WB-1.json
+
+# 4) 指定接收馆 M2 整批签收，随后拆最外层箱
+curl -s $M2/waybills/WB-1/sign -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"OP-M2-SIGN-WB1","actor":{"actor_id":"LIB-CHEN","actor_name":"陈馆员"}}'
+curl -s $M2/boxes/BX-OUT/open -X POST -H 'Content-Type: application/json' \
+  -d '{"op_id":"OP-M2-OPEN-OUT","actor":{"actor_id":"LIB-CHEN"}}'
+
+# 5) 拆箱分送：散件 ART-04 与内箱 BX-B 分别发 M3（重复步骤 2-4 的转交+签收）
+curl -s $M2/disposable | python3 -m json.tool     # 看当前可处置散件/最外层箱
+curl -s $M2/items/ART-03 | python3 -m json.tool   # 查原件在哪个箱、能办什么
+
+# 6) 各馆记录分次、乱序上传中心（可先只传下游签收，制造缺前因）
+curl -s $M3/ops > m3-ops.json                     # 本馆全部 local 办理信封
+curl -s $C/records -X POST -H 'Content-Type: application/json' \
+  -d '{"records":[ <OP-M3-SIGN-WB3 信封> ]}'       # → state=pending + blocked_reason
+curl -s $C/pending | python3 -m json.tool
+curl -s $C/items/ART-03 | python3 -m json.tool     # custody 仍是最后确认状态 + events
+# 前因（dispatch/open/sign/seal…）补齐后再次 POST 任意包含最后一条前因的批次，
+# reconcile 自动级联；也可让馆端直接推送本馆全部记录：
+curl -s $M3/sync -X POST -H 'Content-Type: application/json' \
+  -d '{"center_url":"http://127.0.0.1:9500"}'
+
+# 7) 重送与核对
+curl -s $M1/waybills/WB-1 > WB-1-again.json
+curl -s $M2/waybills/import -X POST -H 'Content-Type: application/json' -d @WB-1-again.json
+curl -s $C/records -X POST -H 'Content-Type: application/json' -d @m3-ops.json  # 重送全量
+curl -s $C/items/ART-03/trace | python3 -m json.tool
+curl -s $C/verify && curl -s $M1/verify && curl -s $M2/verify && curl -s $M3/verify
+```
+
+错误约定：`400` 参数/哈希/信封错误；`404` 单元/凭单/记录不存在；`409`
+规则冲突（非接收馆签收、已在途/已拆/已签、重复封签号/箱号、同 op_id 异内容、
+同编号重复办理等）；`502` 馆端 `/sync` 连不上中心。错误体统一 `{"error": "..."}`。
+
+## 端点一览
+
+馆端（`custody_server.py --role museum --museum-id Mx`）：
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /health` `GET /state` `GET /verify` | 健康、计数、内部不变量自检 |
+| `POST /records/ingest` | 接收中心 register 初始保管信封（单条或 `{records:[...]}`，op_id 幂等） |
+| `POST /seals` | `{op_id?, box_id?, seal_no?, contents:[{kind,id}], actor?}` 新箱封箱 |
+| `POST /boxes/{bid}/open` | 保管馆拆最外层封箱 `{op_id?, actor?}` |
+| `POST /dispatch` | 发出一件散件/一只最外层箱 `{op_id?, waybill_id?, handover_id?, target, to_museum, actor?, carrier?}` |
+| `POST /waybills/import` | 人工 HTTP 转交系统凭单信封（或 `{ticket|waybill: ...}`） |
+| `GET /waybills` / `GET /waybills/{wid}` | 凭单列表 / 可转交的完整凭单信封 |
+| `POST /waybills/{wid}/sign` | 指定接收馆整批签收 `{op_id?, actor?}` |
+| `GET /disposable` | 本馆当前可处置散件与最外层封箱 |
+| `GET /items` | 本馆已知全部原件（含当前 custody 与 actions） |
+| `GET /items/{iid}` / `GET /items/{iid}/history` | 原件位置/可办动作/事件链 |
+| `GET /boxes` / `GET /boxes/{bid}` | 箱列表 / 装箱树与动作 |
+| `GET /ops?type=&all=1` | 本馆办理记录信封（默认仅 local，供上传中心） |
+| `POST /sync` | `{center_url?}` 服务端把本馆 local 记录推中心并记上传跟踪 |
+
+中心（`--role center`）：
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /health` `GET /state` `GET /verify` `GET /museums` | 健康/计数/对账自检/已配置馆地址 |
+| `POST /items` | 登记原件 `{item_id?, name, initial_museum_id, register_op_id?, note?}`，并尝试下发起始馆 |
+| `POST /items/{iid}/push` | 重发初始保管记录到起始馆 |
+| `GET /items` / `GET /items/{iid}` / `GET /items/{iid}/trace` | 全部/单件最后确认保管 + 事件链 + 待核对记录 |
+| `POST /records` | 上传办理记录（单条信封或 `{records:[...]}`），去重+固定点对账，返回每条状态与本次级联应用列表 |
+| `GET /records` / `GET /records/{op_id}` | 记录列表（`?state=pending|applied`）/ 单条 |
+| `GET /pending` | 缺前因留存待核对记录（含原因与引用单元） |
+| `GET /waybills/{wid}` | 中心所见凭单（dispatch 到达后） |
+
+## `custody_demo.py` 覆盖（21 步，`CUSTODY DEMO PASS`）
+
+1. 拉起中心+三馆（动态端口、独立库）；2. 中心登记 6 件原件并自动下发 M1，
+   重复登记/异内容登记幂等与 409；3. M1 三级封箱（BX-A 散件、BX-B 单件、
+   BX-OUT 套装 BX-B+ART-04），可处置集与箱路径断言、重复封签/重复装箱/
+   未知单元/同号重放/异内容全部闸门；4. WB-0001 发出 BX-OUT→M2，凭单身份
+   与闭包清单哈希、发出后拆/发/封全 409、无取消端点；5. 凭单 HTTP 转交
+   M2（落盘 relay/*.json）、M3 导入被拒、重复转交幂等、M2 整批签收；
+   6. **重启 M2** 后旧签收重放成功并继续；7. M2 拆 BX-OUT 取出 ART-04 与
+   BX-B；8. 拆箱分送 WB-0002（ART-04）/WB-0003（BX-B）→M3；9. M3 转交
+   并签收两单，三馆离线闭环；10. **中心先收 M3 签收 WB-0003** → pending
+   待核对且 ART-03 仍确认在 M1；11. 乱序补 5 条前因；12. **重启中心**
+   pending 持久；13. 最后封箱前因到齐 → 7 条因果链一次级联，ART-03 事件链
+   顺序精确断言、终态 M3/BX-B；14. 补齐 WB-0002 与 BX-A 链；15. 旧凭单
+   WB-0001/WB-0002 重送返回已签、10 条旧记录整批重送全 replayed 且事件链
+   长度不变、同号篡改 409、原件不回移；16. 迟到 M3 拆 BX-B 记录推进 +
+   M3 `/sync`；17. 16 线程争用同一散件恰 1 成 15 拒、8 路并发封箱+发出全成
+   并逐馆签收；18. 并发 26 条链整包上中心全部对账、逐件位置正确；
+   19. **重启 M1** 后旧封箱重放 + ART-05/06 新箱 BX-RESTART 发 M3 并对账；
+   20. 四服务 `/verify` 全过 + 只读 SQLite 复核（中心 55 条记录全 applied、
+   15 件原件、ART-03 九事件/ART-04 七事件/争用件三事件、各馆封签唯一与
+   套装关系无悬空、幂等行数）与中心逐件去向总览。
